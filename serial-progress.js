@@ -1,0 +1,280 @@
+/* Serial Progress for Lampa, v0.3.0. Read-only timeline; episode metadata via Lampa API. */
+(function () {
+    'use strict';
+    var ID = 'sp-card-progress';
+    var initialized = false, current = null, timer;
+    function num(v) { v = Number(v); return isFinite(v) && v > 0 ? Math.floor(v) : 0; }
+    function dateToday() {
+        var d = new Date();
+        return d.getFullYear() + '-' + ('0' + (d.getMonth()+1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+    }
+    function seasonsOf(card, data) {
+        var groups = {}, dates = {}, details = {}, source = data.episodes || {}, i;
+        function add(s, n) { if (s && n) groups[s] = Math.max(groups[s] || 0, n); }
+        (Array.isArray(card.seasons) ? card.seasons : []).forEach(function (item) {
+            if (item) add(num(item.season_number), num(item.episode_count));
+        });
+        function read(items, fallback) {
+            if (!Array.isArray(items)) return;
+            items.forEach(function (item) {
+                if (!item) return;
+                var s = num(item.season_number == null ? fallback : item.season_number), e = num(item.episode_number);
+                if (!s || !e) return;
+                add(s,e);
+                var key=s+':'+e, info=details[key] || (details[key]={});
+                ['name','still_path','air_date','runtime','overview'].forEach(function(k){if(item[k])info[k]=item[k];});
+                if (item.air_date && /^\d{4}-\d{2}-\d{2}/.test(item.air_date)) dates[key] = String(item.air_date).slice(0,10);
+            });
+        }
+        read(source.episodes_original, num(source.season_number) || (num(card.number_of_seasons)===1?1:0));
+        read(source.episodes, num(source.season_number) || num(source.seasons_count) || (num(card.number_of_seasons) === 1 ? 1 : 0));
+        var last = card.last_episode_to_air, next = card.next_episode_to_air;
+        [last,next].forEach(function (ep) { if (ep) read([ep],0); });
+        Object.keys(data.spExtra || {}).forEach(function(k){var season=data.spExtra[k];read(season.episodes_original,Number(k));read(season.episodes,Number(k));});
+        if (num(card.number_of_seasons) === 1) add(1,num(card.number_of_episodes));
+        var result = [];
+        Object.keys(groups).sort(function(a,b){return Number(a)-Number(b);}).forEach(function(k){
+            var s = Number(k), episodes = [];
+            for (i=1;i<=groups[k];i++) {
+                var date = dates[s+':'+i], future = date && date > dateToday();
+                // For episodes beyond the last known aired episode, do not claim they have aired.
+                var afterLast = last && num(last.season_number) && (s > num(last.season_number) || (s === num(last.season_number) && i > num(last.episode_number)));
+                episodes.push({number:i, date:date, info:details[s+':'+i] || {}, pending: Boolean(future || (!date && afterLast))});
+            }
+            result.push({number:s, episodes:episodes});
+        });
+        return result;
+    }
+    function percent(card,s,e) {
+        var t = Lampa.Timeline, p = 0, name = card.original_name || card.original_title || card.name || card.title;
+        if (!t) return 0;
+        if (typeof t.watchedEpisode === 'function') {
+            try { p = Number(t.watchedEpisode(card,s,e)) || 0; } catch (ignore) {}
+        }
+        if (!p && name && typeof t.view === 'function' && Lampa.Utils && Lampa.Utils.hash) {
+            try {
+                var meta = typeof t.link === 'function' ? t.link(card,s,e) : undefined;
+                var road = t.view(Lampa.Utils.hash([s,s>10?':':'',e,name].join('')),meta);
+                p = Number(road && road.percent) || 0;
+            } catch (ignore) {}
+        }
+        return Math.max(0,Math.min(100,p));
+    }
+    function model(card,data) {
+        var rows=seasonsOf(card,data), done=0, total=0, listed=0, next=null;
+        rows.forEach(function(row){
+            row.done=0; row.available=0;
+            row.episodes.forEach(function(ep){
+                ep.percent=percent(card,row.number,ep.number);
+                if (ep.percent>0) ep.pending=false;
+                ep.status=ep.percent>=90?'done':ep.percent>0?'partial':ep.pending?'pending':'unseen';
+                listed++;
+                if (!ep.pending) { total++; row.available++; }
+                if (ep.status==='done') {done++;row.done++;}
+                else if (!ep.pending && !next) next={season:row.number,episode:ep.number};
+            });
+        });
+        var incomplete=(num(card.number_of_episodes)>listed || num(card.number_of_seasons)>rows.length), release=null;
+        rows.forEach(function(row){row.episodes.forEach(function(ep){if(ep.date && ep.date>dateToday() && (!release || ep.date<release.date))release={season:row.number,episode:ep.number,date:ep.date};});});
+        return {rows:rows,done:done,total:total,listed:listed,next:next,incomplete:incomplete,release:release};
+    }
+    function el(tag,cls,txt) {
+        var node=document.createElement(tag); if(cls) node.className=cls;
+        if(txt!==undefined) node.textContent=txt; return node;
+    }
+    function prettyDate(value) {
+        if(!value)return 'Дата не объявлена';
+        var parts=value.split('-'), months=['января','февраля','марта','апреля','мая','июня','июля','августа','сентября','октября','ноября','декабря'];
+        return Number(parts[2])+' '+months[Number(parts[1])-1]+' '+parts[0];
+    }
+    function imageUrl(path) {
+        if(!path)return '';
+        if(/^https?:\/\//i.test(path))return path;
+        try {return Lampa.Api.img(path,'w300');}catch(e){return '';}
+    }
+    function control(text,fn){
+        var node=el('div','sp-control selector',text);
+        if(window.$)$(node).on('hover:enter',fn);
+        else node.addEventListener('click',fn);
+        return node;
+    }
+    function notify(text){
+        if(Lampa.Noty && typeof Lampa.Noty.show==='function') Lampa.Noty.show(text);
+        else if(window.console)console.log('[Serial Progress] '+text);
+    }
+    function openTorrents(ctx, s, ep, wholeSeason){
+        if(ep.pending){notify(ep.date?'Серия выйдет '+prettyDate(ep.date):'Серия ещё не вышла');return;}
+        var card=ctx.card, settings=window.lampa_settings || {}, storage=Lampa.Storage;
+        if(settings.torrents_use===false || settings.read_only || (storage && storage.field && storage.field('parser_use')===false)){
+            notify('Поиск торрентов отключён в настройках Lampa');return;
+        }
+        if(!Lampa.Activity || typeof Lampa.Activity.push!=='function'){notify('Поиск торрентов недоступен');return;}
+        var local=card.title || card.name || card.original_name || card.original_title || '';
+        var original=card.original_title || card.original_name || local;
+        if(!local){notify('Не найдено название сериала');return;}
+        var year=String(card.first_air_date || card.release_date || '').slice(0,4);
+        var language=storage && storage.field ? storage.field('parse_lang') : '';
+        var options={df:original,df_year:original+' '+year,df_lg:original+' '+local,df_lg_year:original+' '+local+' '+year,lg:local,lg_year:local+' '+year,lg_df:local+' '+original,lg_df_year:local+' '+original+' '+year};
+        function pad(n){return n<10?'0'+n:String(n);}
+        var suffix=' S'+pad(s)+(wholeSeason?'':'E'+pad(ep.number));
+        // Reuse the current card and the configured search component; no new tracker or server.
+        var movie={};Object.keys(card).forEach(function(k){movie[k]=card[k];});
+        movie.title=local;movie.original_title=original;movie.genres=Array.isArray(movie.genres)?movie.genres:[];
+        if(!movie.original_name)movie.original_name=original;
+        try{
+            Lampa.Activity.push({url:'',title:'Торренты · '+suffix.trim(),component:'torrents',search:(options[language] || original).trim()+suffix,search_one:local+suffix,search_two:original+suffix,movie:movie,page:1});
+        }catch(e){notify('Не удалось открыть торренты');if(window.console)console.warn('[Serial Progress]',e);}
+    }
+    function bindEpisode(ctx,tile,s,ep){
+        var last=0;
+        function launch(whole){var now=Date.now();if(now-last<450)return;last=now;openTorrents(ctx,s,ep,whole);}
+        if(window.$){
+            $(tile).on('hover:enter',function(e){if(e && e.stopPropagation)e.stopPropagation();launch(false);});
+            $(tile).on('hover:long',function(e){if(e && e.stopPropagation)e.stopPropagation();launch(true);});
+            $(tile).on('hover:focus',function(){if(ctx.startItem)ctx.startItem.last=tile;});
+        }else tile.addEventListener('click',function(){launch(false);});
+    }
+    function refreshFocus(ctx, old){
+        var c=Lampa.Controller;
+        if(!c || !c.enabled || !c.collectionSet || !c.collectionFocus)return;
+        try{
+            var active=c.enabled(), link=active.controller && active.controller.link;
+            if(active.name!=='full_start' || !link || typeof link.render!=='function')return;
+            var root=link.render(true);root=root && (root.nodeType?root:root[0]);
+            if(!root || !root.contains(ctx.ui.box))return;
+            var focus=old && root.contains(old)?old:ctx.ui.cards.querySelector('.selector');
+            if(!focus)focus=root.querySelector('.selector.focus');
+            c.collectionSet(root);c.collectionFocus(focus || false,root);
+            if(focus && ctx.startItem)ctx.startItem.last=focus;
+        }catch(ignore){}
+    }
+    function loadSeason(ctx, row){
+        var s=row.number;
+        if(ctx.requested[s] || !Lampa.Api || typeof Lampa.Api.seasons!=='function' || !ctx.card.id)return;
+        // Request only the season being displayed, using the active metadata provider.
+        ctx.requested[s]=true;
+        try { Lampa.Api.seasons(ctx.card,[s],function(result){
+            if(!result || !result[s])return;
+            ctx.data.spExtra[s]=result[s];
+            if(current===ctx)schedule();
+        }); } catch(e) {if(window.console)console.warn('[Serial Progress] season',e);}
+    }
+    function createPanel(ctx, anchor){
+        var box=el('div',ID), body=ctx.root.querySelector('.full-start-new__body');
+        var full=ctx.link && ctx.link.items;ctx.startItem=full && full[0];
+        if(body && body.contains(anchor))body.parentNode.insertBefore(box,body.nextSibling);
+        else anchor.parentNode.insertBefore(box,anchor.nextSibling);
+        var ui=ctx.ui={box:box,summary:el('div','sp-summary'), release:el('div','sp-release'),bar:el('div','sp-bar'),fill:el('div','sp-fill'), season:el('span','sp-season'), page:el('span','sp-page'), cards:el('div','sp-cards'), foot:el('div','sp-foot')};
+        box.appendChild(ui.summary);ui.bar.appendChild(ui.fill);box.appendChild(ui.bar);box.appendChild(ui.release);
+        var nav=el('div','sp-nav');
+        function shiftSeason(d){var m=model(ctx.card,ctx.data), n=ctx.seasonIndex+d;if(n>=0 && n<m.rows.length){ctx.seasonIndex=n;ctx.page=0;safeRender();}}
+        function shiftPage(d){var m=model(ctx.card,ctx.data), row=m.rows[ctx.seasonIndex];if(!row)return;var n=ctx.page+d;if(n>=0 && n<Math.ceil(row.episodes.length/4)){ctx.page=n;safeRender();}}
+        ui.prevSeason=control('‹ Сезон',function(){shiftSeason(-1);});ui.nextSeason=control('Сезон ›',function(){shiftSeason(1);});
+        ui.prevPage=control('‹ Серии',function(){shiftPage(-1);});ui.nextPage=control('Серии ›',function(){shiftPage(1);});
+        [ui.prevSeason,ui.season,ui.nextSeason,ui.prevPage,ui.page,ui.nextPage].forEach(function(n){nav.appendChild(n);});
+        box.appendChild(nav);box.appendChild(ui.cards);box.appendChild(ui.foot);
+        return ui;
+    }
+    function render() {
+        if(!current || !current.root || !document.documentElement.contains(current.root))return;
+        var ctx=current, root=ctx.root, card=ctx.card, data=ctx.data;
+        var anchor=root.querySelector('.full-start-new__buttons, .full-start__buttons') || root.querySelector('.full-start-new__details, .full-start__details');
+        if(!anchor)return;
+        var m=model(card,data);
+        if(!ctx.ui || !root.contains(ctx.ui.box))createPanel(ctx,anchor);
+        var ui=ctx.ui;
+        if(!m.rows.length){ui.summary.textContent='Серии: нет данных';return;}
+        if(ctx.seasonIndex===null){
+            ctx.seasonIndex=0;ctx.page=0;
+            if(m.next)m.rows.forEach(function(row,i){if(row.number===m.next.season){ctx.seasonIndex=i;ctx.page=Math.floor((m.next.episode-1)/4);}});
+        }
+        ctx.seasonIndex=Math.min(ctx.seasonIndex,m.rows.length-1);
+        var row=m.rows[ctx.seasonIndex], pages=Math.max(1,Math.ceil(row.episodes.length/4));
+        ctx.page=Math.min(ctx.page,pages-1);
+        ui.summary.textContent='Серии · Просмотрено '+m.done+' из '+m.total+' вышедших'+(m.incomplete?' (по доступным данным)':'');
+        ui.fill.style.width=(m.total?Math.round(m.done*100/m.total):0)+'%';
+        ui.release.textContent=m.release?'Новая серия: '+m.release.season+' сезон, '+m.release.episode+' серия · '+prettyDate(m.release.date):/^(Ended|Canceled)$/i.test(card.status || '')?'Сериал завершён':'Дата следующей серии пока не объявлена';
+        ui.season.textContent='Сезон '+row.number+' · '+row.done+'/'+row.available;
+        ui.page.textContent=(ctx.page+1)+' / '+pages;
+        [[ui.prevSeason,ctx.seasonIndex===0],[ui.nextSeason,ctx.seasonIndex===m.rows.length-1],[ui.prevPage,ctx.page===0],[ui.nextPage,ctx.page===pages-1]].forEach(function(item){item[0].style.opacity=item[1]?'.4':'1';});
+        // Avoid replacing controls or images on ordinary timeline updates.
+        var visible=row.episodes.slice(ctx.page*4,ctx.page*4+4);
+        var signature=JSON.stringify([row.number,visible]);
+        if(ui.signature!==signature){
+            var oldFocus=root.querySelector('.selector.focus');
+            ui.signature=signature;ui.cards.textContent='';
+            visible.forEach(function(ep){
+                var tile=el('div','sp-tile selector'), frame=el('div','sp-frame sp-'+ep.status), image=imageUrl(ep.info.still_path);
+                if(image){var img=el('img');img.alt='';img.onerror=function(){if(img.parentNode)img.parentNode.removeChild(img);};img.src=image;frame.appendChild(img);}
+                frame.appendChild(el('div','sp-number',String(ep.number)));
+                var status=ep.status==='done'?'✓ Просмотрено':ep.status==='partial'?Math.round(ep.percent)+'%':ep.status==='pending'?'Скоро':'Не просмотрено';
+                frame.appendChild(el('div','sp-tag',status));
+                if(ep.percent>0){var progress=el('div','sp-epbar'), progressFill=el('div');progressFill.style.width=ep.percent+'%';progress.appendChild(progressFill);frame.appendChild(progress);}
+                tile.appendChild(frame);
+                tile.appendChild(el('div','sp-name',ep.number+'. '+(ep.info.name || 'Серия '+ep.number)));
+                tile.appendChild(el('div','sp-date',prettyDate(ep.date)+(ep.info.runtime?' · '+ep.info.runtime+' мин':'')));
+                bindEpisode(ctx,tile,row.number,ep);
+                ui.cards.appendChild(tile);
+            });
+            refreshFocus(ctx,oldFocus);
+        }
+        ui.foot.textContent=m.next?'Продолжить: сезон '+m.next.season+', серия '+m.next.episode:m.total?'Все известные вышедшие серии просмотрены':'Нет известных вышедших серий';
+        ui.foot.textContent += ' · OK: торренты серии · удержание OK: сезон';
+        loadSeason(ctx,row);
+    }
+    function safeRender(){try{render();}catch(e){if(window.console)console.warn('[Serial Progress]',e);}}
+    function schedule(){clearTimeout(timer);timer=setTimeout(safeRender,160);}
+    function start(){
+        if(initialized || window.__lampaSerialProgress || !window.Lampa || !Lampa.Listener || !Lampa.Timeline) return;
+        initialized=true;window.__lampaSerialProgress=true;
+        var css=el('style');css.id=ID+'-css';css.textContent=
+          '.'+ID+'{margin:1em 0 .4em;color:#fff;font-size:.95em;text-shadow:0 1px 3px #111;min-width:0;}' +
+          '.'+ID+' .sp-summary{font-size:1.24em;font-weight:600;}' +
+          '.'+ID+' .sp-release{color:#f4d28a;margin:.35em 0;}' +
+          '.'+ID+' .sp-bar{height:.24em;background:rgba(255,255,255,.25);border-radius:1em;overflow:hidden;margin:.35em 0;max-width:28em;}' +
+          '.'+ID+' .sp-fill{height:100%;background:#60ce88;}' +
+          '.'+ID+' .sp-nav{display:flex;align-items:center;flex-wrap:wrap;margin:.4em 0;}' +
+          '.'+ID+' .sp-control{background:rgba(255,255,255,.15);border:.12em solid transparent;border-radius:.45em;padding:.35em .65em;margin:0 .4em .25em 0;cursor:pointer;}' +
+          '.'+ID+' .sp-control.focus{border-color:white;background:#eee;color:#222;text-shadow:none;}' +
+          '.'+ID+' .sp-season, .'+ID+' .sp-page{padding:0 .65em .2em .25em;white-space:nowrap;}' +
+          '.'+ID+' .sp-cards{display:flex;align-items:flex-start;}' +
+          '.'+ID+' .sp-tile{width:24%;min-width:0;flex-shrink:0;margin-right:1.25%;}' +
+          '.'+ID+' .sp-tile{cursor:pointer;border-radius:.6em;}' +
+          '.'+ID+' .sp-tile.focus .sp-frame{outline:.16em solid white;outline-offset:-.16em;}' +
+          '.'+ID+' .sp-tile:last-child{margin-right:0;}' +
+          '.'+ID+' .sp-frame{position:relative;padding-top:56.25%;overflow:hidden;border-radius:.6em;background:rgba(80,87,100,.9);box-shadow:inset 0 0 0 .12em rgba(255,255,255,.2);}' +
+          '.'+ID+' .sp-frame img{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:cover;}' +
+          '.'+ID+' .sp-frame.sp-pending img{opacity:.55;}' +
+          '.'+ID+' .sp-number{position:absolute;bottom:.22em;left:.35em;font-size:1.5em;font-weight:700;}' +
+          '.'+ID+' .sp-tag{position:absolute;top:.35em;right:.35em;max-width:90%;border-radius:.32em;padding:.22em .4em;background:rgba(22,25,32,.85);font-size:.72em;}' +
+          '.'+ID+' .sp-done .sp-tag{background:#236e45;} .'+ID+' .sp-partial .sp-tag{background:#8c6419;} .'+ID+' .sp-pending .sp-tag{background:#305d8e;}' +
+          '.'+ID+' .sp-epbar{position:absolute;bottom:0;left:0;right:0;height:.24em;background:rgba(255,255,255,.25);}' +
+          '.'+ID+' .sp-epbar div{height:100%;background:#60ce88;} .'+ID+' .sp-partial .sp-epbar div{background:#f3be58;}' +
+          '.'+ID+' .sp-name{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:.35em;}' +
+          '.'+ID+' .sp-date, .'+ID+' .sp-foot{opacity:.85;font-size:.82em;margin-top:.22em;}' +
+          '.'+ID+' .sp-foot{margin-top:.55em;}';
+        document.head.appendChild(css);
+        Lampa.Listener.follow('full',function(e){
+            try{
+                if(e.type!=='complite' && e.type!=='complete')return;
+                var data=e.data || {}, card=data.movie || (e.object && e.object.card) || {};
+                if(!(card.original_name || card.first_air_date || card.number_of_seasons || card.media_type==='tv'))return;
+                var root=e.body && (e.body.nodeType?e.body:e.body[0]);
+                if(!root && e.link && typeof e.link.render==='function'){var r=e.link.render();root=r && (r.nodeType?r:r[0]);}
+                if(!root)return;
+                // Keep additional metadata on a private shallow copy, not Lampa's card object.
+                if(current && current.root===root && current.card.id===card.id){safeRender();return;}
+                var copy={};Object.keys(data).forEach(function(k){copy[k]=data[k];});copy.spExtra={};
+                current={root:root,link:e.link,card:card,data:copy,requested:{},seasonIndex:null,page:0};safeRender();schedule();
+            }catch(err){if(window.console)console.warn('[Serial Progress]',err);}
+        });
+        if(Lampa.Timeline.listener && typeof Lampa.Timeline.listener.follow==='function'){
+            Lampa.Timeline.listener.follow('update',schedule);
+            Lampa.Timeline.listener.follow('read',schedule);
+        }
+        if(Lampa.Listener && typeof Lampa.Listener.follow==='function') Lampa.Listener.follow('state:changed',function(e){if(e && (e.target==='timeline' || e.targer==='timeline'))schedule();});
+        if(window.console)console.log('[Serial Progress] v0.3.0 loaded');
+    }
+    if(window.Lampa && Lampa.Listener && Lampa.Timeline)start();
+    else {var attempts=0, wait=setInterval(function(){if(window.Lampa && Lampa.Listener && Lampa.Timeline){clearInterval(wait);start();}else if(++attempts>120)clearInterval(wait);},500);}
+})();
